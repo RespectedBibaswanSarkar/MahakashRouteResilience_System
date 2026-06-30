@@ -8,7 +8,7 @@ from typing import Optional
 
 import numpy as np
 import rasterio
-from rasterio.windows import Window
+from rasterio.windows import Window, transform as window_transform
 
 from RouteResilience.config import DatasetConfig
 from RouteResilience.transforms import (
@@ -32,6 +32,8 @@ class TileInfo:
     y_offset: int = 0
     width: int = 0
     height: int = 0
+    crs: Optional[str] = None            # BUG 7: scene CRS as string (e.g. "EPSG:32643")
+    transform: Optional[tuple] = None    # BUG 7: per-tile affine (a, b, c, d, e, f)
 
 
 def _is_empty(tile: np.ndarray, threshold: float) -> bool:
@@ -76,6 +78,10 @@ def generate_tiles(
         full_w = src2.width
         full_h = src2.height
 
+        # BUG 7: capture scene georeferencing once (available on the rasterio source).
+        scene_crs = src2.crs.to_string() if src2.crs else None
+        scene_transform = src2.transform
+
         tiles_dir = output_dir / scene_name / "tiles"
         masks_dir = output_dir / scene_name / "masks"
         meta_dir = output_dir / scene_name / "metadata"
@@ -91,6 +97,9 @@ def generate_tiles(
                     continue
 
                 window = Window(x, y, tile_size, tile_size)
+
+                # BUG 7: per-tile affine = scene transform shifted to this window's origin.
+                tile_transform = window_transform(window, scene_transform)
 
                 b2 = src2.read(1, window=window).astype(np.float32)
                 b3 = src3.read(1, window=window).astype(np.float32)
@@ -120,6 +129,8 @@ def generate_tiles(
                 tile_path = tiles_dir / f"{tile_name}.npy"
                 np.save(tile_path, tile)
 
+                tile_transform_tuple = tuple(tile_transform)[:6]
+
                 tile_info = TileInfo(
                     tile_path=tile_path,
                     row=y // stride,
@@ -128,6 +139,8 @@ def generate_tiles(
                     y_offset=y,
                     width=tile_size,
                     height=tile_size,
+                    crs=scene_crs,                     # BUG 7
+                    transform=tile_transform_tuple,    # BUG 7
                 )
 
                 if mask_array is not None:
@@ -149,6 +162,8 @@ def generate_tiles(
                     "width": tile_size,
                     "height": tile_size,
                     "has_mask": tile_info.mask_path is not None,
+                    "crs": scene_crs,                              # BUG 7
+                    "transform": list(tile_transform_tuple),       # BUG 7
                 }
                 meta_path = meta_dir / f"{tile_name}.json"
                 with open(meta_path, "w") as f:

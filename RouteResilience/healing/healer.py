@@ -24,7 +24,7 @@ def find_endpoints(G: nx.Graph) -> List[Tuple[int, Tuple[int, int]]]:
 def kdtree_endpoint_search(
     endpoints: List[Tuple[int, Tuple[int, int]]],
     distance_threshold: float = 100.0,
-) -> List[Tuple[Tuple[int, int], Tuple[int, int], float]]:
+) -> List[Tuple[Tuple[int, int], float]]:
     if len(endpoints) < 2:
         return []
 
@@ -32,12 +32,10 @@ def kdtree_endpoint_search(
     ids = [eid for eid, _ in endpoints]
 
     tree = KDTree(coords)
-    candidates: List[Tuple[Tuple[int, int], Tuple[int, int], float]] = []
+    candidates: List[Tuple[Tuple[int, int], float]] = []
     processed: Set[Tuple[int, int]] = set()
 
     for i, (eid_i, (yi, xi)) in enumerate(endpoints):
-        if (eid_i, eid_i) in processed:
-            continue
         distances, indices = tree.query(coords[i], k=min(10, len(endpoints)))
         for j, dist in zip(indices, distances):
             if i == j:
@@ -49,12 +47,13 @@ def kdtree_endpoint_search(
             if dist <= distance_threshold:
                 candidates.append(((eid_i, eid_j), dist))
                 processed.add(pair)
-                processed.add((eid_j, eid_i))
 
     return candidates
 
 
 def compute_edge_cost(
+    u: int,
+    v: int,
     u_coord: Tuple[int, int],
     v_coord: Tuple[int, int],
     G: nx.Graph,
@@ -94,12 +93,14 @@ def compute_edge_cost(
 
 
 def angular_consistency(
+    u: int,
+    v: int,
     u_coord: Tuple[int, int],
     v_coord: Tuple[int, int],
     G: nx.Graph,
     angle_threshold: float = 0.5,
 ) -> bool:
-    cost, _, angular_cost, _ = compute_edge_cost(u_coord, v_coord, G, alpha=0, beta=1, gamma=0)
+    _, _, angular_cost, _ = compute_edge_cost(u, v, u_coord, v_coord, G, alpha=0, beta=1, gamma=0)
     return angular_cost <= angle_threshold
 
 
@@ -144,11 +145,11 @@ def candidate_edge_generation(
 
         if not obstacle_checking(u_coord, v_coord, obstacle_mask):
             continue
-        if not angular_consistency(u_coord, v_coord, G, angle_threshold):
+        if not angular_consistency(u, v, u_coord, v_coord, G, angle_threshold):
             continue
 
         cost, distance, angular_cost, curvature = compute_edge_cost(
-            u_coord, v_coord, G, alpha, beta, gamma
+            u, v, u_coord, v_coord, G, alpha, beta, gamma
         )
         valid_edges.append((u, v, cost))
 
@@ -196,6 +197,8 @@ def heal_graph_kruskal(
     for u, v, cost in sorted_edges:
         if u not in H or v not in H:
             continue
+        if u not in node_to_idx or v not in node_to_idx:
+            continue
         if dsu.find(node_to_idx[u]) != dsu.find(node_to_idx[v]):
             pixel_path = [
                 H.nodes[u].get("pixel_coord", (0, 0)),
@@ -213,6 +216,8 @@ def heal_graph_kruskal(
                 road_width=1.0,
                 weight=cost,
                 healed=True,
+                provenance="inferred",  # §2 contract: healed edges are inferred, not observed
+                confidence=0.5,
             )
             dsu.union(node_to_idx[u], node_to_idx[v])
 
@@ -269,9 +274,11 @@ def heal_graph_prim(
             road_width=1.0,
             weight=cost,
             healed=True,
+            provenance="inferred",  # §2 contract: healed edges are inferred, not observed
+            confidence=0.5,
         )
         visited.add(v)
-        unvisited.remove(v)
+        unvisited.discard(v)
 
     return H
 

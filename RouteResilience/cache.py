@@ -28,6 +28,8 @@ def _scene_cache_key(scene: SceneInfo, config: DatasetConfig) -> str:
         str(config.histogram_equalization),
         str(config.clahe),
         str(config.contrast_stretching),
+        str(getattr(config, "label_dilation", 0)),  # dilation changes bust the cache
+        "georefv1",                                   # BUG 7: bump invalidates pre-georef caches
     ]
     raw = "|".join(parts)
     return hashlib.md5(raw.encode()).hexdigest()
@@ -75,6 +77,8 @@ def save_to_cache(
                     "tile_path": str(t.tile_path),
                     "mask_path": str(t.mask_path) if t.mask_path else None,
                     "metadata_path": str(t.metadata_path) if t.metadata_path else None,
+                    "crs": t.crs,  # BUG 7: persist scene CRS
+                    "transform": list(t.transform) if t.transform else None,  # BUG 7: persist per-tile affine
                 }
             )
         with open(cache_dir / "tiles.json", "w") as f:
