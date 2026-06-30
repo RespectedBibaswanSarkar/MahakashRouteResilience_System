@@ -55,6 +55,12 @@ class ISROLISSScene:
                             y_offset=tm.get("y_offset", 0),
                             width=tm.get("width", 0),
                             height=tm.get("height", 0),
+                            crs=tm.get("crs"),  # BUG 7: restore scene CRS from cache
+                            transform=(
+                                tuple(tm["transform"])  # BUG 7: restore per-tile affine
+                                if tm.get("transform")
+                                else None
+                            ),
                         )
                     )
             self.mask = cached.get("mask")
@@ -62,6 +68,24 @@ class ISROLISSScene:
             return
 
         self.mask = discover_and_load_mask(self.info)
+
+        # Dilate 1px centerline labels so the task is learnable and IoU is measurable.
+        # Training aid only — report relaxed_iou against centerlines as the honest metric.
+        if self.mask is not None and getattr(self.config, "label_dilation", 0) > 0:
+            from scipy.ndimage import binary_dilation
+            before = int(self.mask.sum())
+            self.mask = binary_dilation(
+                self.mask, iterations=self.config.label_dilation
+            ).astype(np.uint8)
+            after = int(self.mask.sum())
+            logger.info(
+                "Dilated labels by %dpx: %d -> %d road px (%.2f%% -> %.2f%%)",
+                self.config.label_dilation,
+                before,
+                after,
+                100.0 * before / self.mask.size,
+                100.0 * after / self.mask.size,
+            )
 
         self.tiles = generate_tiles(
             band2_path=self.info.band2_path,
@@ -160,9 +184,27 @@ class ISROLISSDataset(Dataset):
             return
 
         if self.config.split_mode == "spatial":
-            sorted_tiles = sorted(all_tiles, key=lambda t: (t[1].y_offset, t[1].x_offset))
-            all_tiles = sorted_tiles
+            # Split spatially WITHIN each scene, then combine. Keeps every city in
+            # every split and prevents overlapping neighbors leaking across splits
+            # (a global sort would interleave scenes by identical pixel offsets).
+            train_tiles: list[tuple[int, TileInfo]] = []
+            val_tiles: list[tuple[int, TileInfo]] = []
+            test_tiles: list[tuple[int, TileInfo]] = []
 
+            for scene_idx in range(len(self.scenes)):
+                scene_tiles = [(si, t) for si, t in all_tiles if si == scene_idx]
+                scene_tiles.sort(key=lambda t: (t[1].y_offset, t[1].x_offset))
+                n = len(scene_tiles)
+                tr_end = int(n * self.config.train_ratio)
+                va_end = tr_end + int(n * self.config.val_ratio)
+                train_tiles += scene_tiles[:tr_end]
+                val_tiles += scene_tiles[tr_end:va_end]
+                test_tiles += scene_tiles[va_end:]
+
+            self.tiles = {"train": train_tiles, "val": val_tiles, "test": test_tiles}[self.split]
+            return
+
+        # Random split: shuffle all tiles together and slice.
         rng.shuffle(all_tiles)
         train_end = int(total * self.config.train_ratio)
         val_end = train_end + int(total * self.config.val_ratio)
@@ -183,24 +225,42 @@ class ISROLISSDataset(Dataset):
 
         tile = np.load(tile_info.tile_path)
         if tile.ndim == 3 and tile.shape[-1] == 3:
-            tile = np.transpose(tile, (2, 0, 1))
-
-        result: dict[str, Any] = {
-            "image": torch.from_numpy(tile.astype(np.float32)),
-            "scene_name": scene.info.scene_name,
-            "x_offset": tile_info.x_offset,
-            "y_offset": tile_info.y_offset,
-        }
+            tile = np.transpose(tile, (2, 0, 1))  # HWC -> CHW
 
         if tile_info.mask_path and tile_info.mask_path.exists():
             mask = np.load(tile_info.mask_path)
-            if mask.ndim == 2:
-                mask = np.expand_dims(mask, 0)
-            result["mask"] = torch.from_numpy(mask.astype(np.int64))
         else:
-            result["mask"] = torch.zeros((1, tile_info.height, tile_info.width), dtype=torch.int64)
+            mask = np.zeros((tile_info.height, tile_info.width), dtype=np.uint8)
+        if mask.ndim == 2:
+            mask = mask[None, ...]  # -> [1, H, W]
 
-        return result
+        # Synchronized geometric augmentation (train split only).
+        if self.split == "train" and getattr(self.config, "augment", False) \
+                and getattr(self.config, "augment_geometric", True):
+            p = getattr(self.config, "augmentation_prob", 0.5)
+            if random.random() < p:                       # horizontal flip
+                tile = tile[:, :, ::-1]
+                mask = mask[:, :, ::-1]
+            if random.random() < p:                       # vertical flip
+                tile = tile[:, ::-1, :]
+                mask = mask[:, ::-1, :]
+            k = random.randint(0, 3)                       # rot90 x k (square tiles)
+            if k:
+                tile = np.rot90(tile, k, axes=(1, 2))
+                mask = np.rot90(mask, k, axes=(1, 2))
+            # torch can't take negative-stride / rotated views
+            tile = np.ascontiguousarray(tile)
+            mask = np.ascontiguousarray(mask)
+
+        return {
+            "image": torch.from_numpy(tile.astype(np.float32)),
+            "mask": torch.from_numpy(mask.astype(np.int64)),
+            "scene_name": scene.info.scene_name,
+            "x_offset": tile_info.x_offset,
+            "y_offset": tile_info.y_offset,
+            "crs": tile_info.crs,            # BUG 7: scene CRS (e.g. "EPSG:32643")
+            "transform": tile_info.transform,  # BUG 7: per-tile affine (6 floats) or None
+        }
 
     @property
     def total_tiles(self) -> int:
